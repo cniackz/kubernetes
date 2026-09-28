@@ -19,14 +19,17 @@ package reconciler
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/util/goroutinemap/exponentialbackoff"
 	volumepkg "k8s.io/kubernetes/pkg/volume"
@@ -101,7 +104,8 @@ func NewReconciler(
 	mounter mount.Interface,
 	hostutil hostutil.HostUtils,
 	volumePluginMgr *volumepkg.VolumePluginMgr,
-	kubeletPodsDir string) Reconciler {
+	kubeletPodsDir string,
+) Reconciler {
 	return &reconciler{
 		kubeClient:                      kubeClient,
 		controllerAttachDetachEnabled:   controllerAttachDetachEnabled,
@@ -281,6 +285,19 @@ func (rc *reconciler) unmountDetachDevices(logger klog.Logger) {
 			// could start in the meantime. The only goroutine that adds new operations is this reconciler.
 			attachedVolume, _ = rc.actualStateOfWorld.GetAttachedVolume(attachedVolume.VolumeName)
 			if attachedVolume.DeviceMayBeMounted() {
+				// Global mount reconstruction can add a staged device to the
+				// actual state with no pod naming it, when a pod's vol_data.json
+				// is unreadable and its mount reference cannot be matched back to
+				// the stage path (a driver that publishes from a subdirectory of
+				// the stage path, as ceph-csi RBD does with fscrypt, is one such
+				// case). If a pod still holds a live bind mount of the device,
+				// unstaging now would detach the disk from under it, so postpone
+				// until that mount is gone. See issue #101791.
+				if utilfeature.DefaultFeatureGate.Enabled(features.CSIGlobalMountReconstruction) &&
+					rc.deviceStillBoundInPod(logger, attachedVolume.DeviceMountPath) {
+					logger.V(4).Info(attachedVolume.GenerateMsgDetailed("Postponing operationExecutor.UnmountDevice, a pod still has the device mounted", ""))
+					continue
+				}
 				// Volume is globally mounted to device, unmount it
 				logger.V(5).Info(attachedVolume.GenerateMsgDetailed("Starting operationExecutor.UnmountDevice", ""))
 				err := rc.operationExecutor.UnmountDevice(
@@ -312,6 +329,59 @@ func (rc *reconciler) unmountDetachDevices(logger klog.Logger) {
 			}
 		}
 	}
+}
+
+// deviceStillBoundInPod reports whether the device staged at deviceMountPath is
+// still bind mounted into a live pod directory.
+//
+// Global mount reconstruction (reconstructGlobalVolumes) can add a staged device
+// to the actual state of world with no pod naming it, when a pod's vol_data.json
+// is unreadable and its pod-local mount reference cannot be matched back to the
+// stage path. A driver that publishes the pod from a subdirectory of the stage
+// path, as ceph-csi RBD does with fscrypt, is one such case: the pod's bind
+// mount is not a mount reference of the stage path, so the pod-local fallback
+// declines it. Unstaging the device while that pod mount is alive detaches the
+// disk from under the pod (issue #101791).
+//
+// A pod's bind mount of the volume shares the staged filesystem's device even
+// when it binds a subdirectory of it, so this compares the device behind
+// deviceMountPath against the device behind every mount under the kubelet pods
+// directory, rather than looking at mount references, which a subdirectory bind
+// does not share.
+func (rc *reconciler) deviceStillBoundInPod(logger klog.Logger, deviceMountPath string) bool {
+	if deviceMountPath == "" {
+		return false
+	}
+	mounts, err := rc.mounter.List()
+	if err != nil {
+		// A read error is not a reason to pull a possibly live device: err on
+		// the side of leaving it staged and retrying on the next sync.
+		logger.Error(err, "Could not list mounts before unstaging a reconstructed device; leaving it staged", "deviceMountPath", deviceMountPath)
+		return true
+	}
+	var device string
+	for i := range mounts {
+		if mounts[i].Path == deviceMountPath {
+			device = mounts[i].Device
+			break
+		}
+	}
+	if device == "" {
+		// The stage path is not mounted, so no pod can be bind mounted to it.
+		return false
+	}
+	podsPrefix := strings.TrimSuffix(rc.kubeletPodsDir, "/") + "/"
+	for i := range mounts {
+		if mounts[i].Path == deviceMountPath || mounts[i].Device != device {
+			continue
+		}
+		if strings.HasPrefix(mounts[i].Path, podsPrefix) {
+			logger.V(4).Info("A pod still has the reconstructed device bind mounted; postponing unstage",
+				"deviceMountPath", deviceMountPath, "podMountPath", mounts[i].Path)
+			return true
+		}
+	}
+	return false
 }
 
 // ignore nestedpendingoperations.IsAlreadyExists and exponentialbackoff.IsExponentialBackoff errors, they are expected.
