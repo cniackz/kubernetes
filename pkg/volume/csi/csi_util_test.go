@@ -130,7 +130,7 @@ func TestSaveVolumeData(t *testing.T) {
 		specVolID := fmt.Sprintf("spec-volid-%d", i)
 		targetPath := getTargetPath(testPodUID, specVolID, plug.host)
 		mountDir := filepath.Join(targetPath, "mount")
-		if err := os.MkdirAll(mountDir, 0755); err != nil && !os.IsNotExist(err) {
+		if err := os.MkdirAll(mountDir, 0o755); err != nil && !os.IsNotExist(err) {
 			t.Errorf("failed to create dir [%s]: %v", mountDir, err)
 		}
 
@@ -456,6 +456,26 @@ func TestFindGlobalMountDataFromPodMount(t *testing.T) {
 		}
 		if dir != unnamedDir || data[volDataKey.volHandle] != "some-handle" {
 			t.Errorf("got %q with handle %q, want the unnamed mount %q", dir, data[volDataKey.volHandle], unnamedDir)
+		}
+	})
+
+	t.Run("a reference that is not a globalmount is skipped", func(t *testing.T) {
+		// The data directory setup wrote names staged-pv, so only the
+		// globalmount-name check keeps a plain sibling of globalmount on the
+		// same device from being followed. A driver binds a pod from the
+		// globalmount, or a subdirectory of it, never from a sibling; taking
+		// that sibling would load the neighbouring vol_data.json by filesystem
+		// accident rather than because the pod is mounted from it.
+		plug, podLocalDir, _ := setup(t, "staged-pv", func(podMount, globalMount string) []mount.MountPoint {
+			sibling := filepath.Join(filepath.Dir(globalMount), "notglobalmount")
+			return []mount.MountPoint{
+				{Device: device, Path: sibling},
+				{Device: device, Path: podMount},
+			}
+		})
+
+		if _, _, err := findGlobalMountDataFromPodMount(plug.host, podLocalDir, "staged-pv"); err == nil {
+			t.Fatal("a mount reference that is not a globalmount was followed; it must be skipped")
 		}
 	})
 }
