@@ -18,7 +18,6 @@ package csi
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -137,7 +136,7 @@ func findGlobalMountDataFromPodMount(host volume.VolumeHost, mountPath, specVolI
 		}
 		// MountDevice names the directory after the driver and the hash of the
 		// volume handle, so data naming anything else is not this mount's.
-		if data[volDataKey.driverName] != driver || fmt.Sprintf("%x", sha256.Sum256([]byte(data[volDataKey.volHandle]))) != volSha {
+		if data[volDataKey.driverName] != driver || globalVolumeDirName(data[volDataKey.volHandle]) != volSha {
 			klog.V(4).Info(log("skipping mount reference %s, its volume data names another volume", ref))
 			continue
 		}
