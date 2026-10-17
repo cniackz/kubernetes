@@ -108,10 +108,10 @@ func (p *csiPlugin) ListGlobalVolumes() ([]volume.GlobalVolume, error) {
 func (p *csiPlugin) loadGlobalVolume(volDir string) (volume.GlobalVolume, bool) {
 	// A volume directory with no globalmount in it holds no staged volume, as
 	// when an unstage stopped after removing globalmount but before removing
-	// vol_data.json. The entry is looked up in a
-	// listing of the volume directory rather than with a stat of globalmount
-	// itself, which on a mounted volume reaches the filesystem behind it and
-	// would block kubelet startup on an unreachable NFS server.
+	// vol_data.json. The entry is looked up in a listing of the volume
+	// directory rather than with a stat of globalmount itself, which on a
+	// mounted volume reaches the filesystem behind it and would block kubelet
+	// startup on an unreachable NFS server.
 	deviceMountPath := filepath.Join(volDir, globalMountInGlobalPath)
 	entries, err := os.ReadDir(volDir)
 	if err != nil {
