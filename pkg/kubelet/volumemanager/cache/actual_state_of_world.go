@@ -575,8 +575,7 @@ func (asw *actualStateOfWorld) MarkDeviceAsUncertain(
 	return asw.SetDeviceMountState(volumeName, operationexecutor.DeviceMountUncertain, devicePath, deviceMountPath, seLinuxMountContext)
 }
 
-func (asw *actualStateOfWorld) MarkDeviceAsUncertainViaReconstruction(
-	volumeName v1.UniqueVolumeName, deviceMountPath, seLinuxMountContext string) error {
+func (asw *actualStateOfWorld) MarkDeviceAsUncertainViaReconstruction(volumeName v1.UniqueVolumeName, deviceMountPath, seLinuxMountContext string) error {
 	if err := asw.MarkDeviceAsUncertain(volumeName, "", deviceMountPath, seLinuxMountContext); err != nil {
 		return err
 	}
