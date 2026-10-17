@@ -715,6 +715,8 @@ func TestParseGlobalMountRef(t *testing.T) {
 		{"three levels below", "/var/lib/kubelet/plugins/kubernetes.io/csi/drv/abc/globalmount/a/b/c", "drv", "abc", true},
 		{"resolved kubelet root", "/data/kubelet/plugins/kubernetes.io/csi/drv/abc/globalmount", "drv", "abc", true},
 		{"globalmount elsewhere", "/mnt/data/globalmount", "", "", false},
+		{"globalmount deep elsewhere", "/srv/exports/drv/abc/globalmount", "", "", false},
+		{"other plugin's globalmount", "/var/lib/kubelet/plugins/kubernetes.io/other/drv/abc/globalmount", "", "", false},
 		{"plugin directory itself", "/var/lib/kubelet/plugins/kubernetes.io/csi", "", "", false},
 		{"volume directory", "/var/lib/kubelet/plugins/kubernetes.io/csi/drv/abc", "", "", false},
 		{"not globalmount", "/var/lib/kubelet/plugins/kubernetes.io/csi/drv/abc/other", "", "", false},
