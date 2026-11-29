@@ -59,12 +59,17 @@ func (rc *reconciler) reconstructVolumes(logger klog.Logger) {
 	// Volumes that are still staged but have no pod directory naming them are
 	// found by asking the plugins, which is independent of the walk below and
 	// runs even when that walk cannot.
-	if utilfeature.DefaultFeatureGate.Enabled(features.CSIGlobalMountReconstruction) {
-		rc.reconstructGlobalVolumes(logger)
-	}
-
 	// Get volumes information by reading the pod's directory
 	podVolumes, err := getVolumesFromPodDir(logger, rc.kubeletPodsDir)
+	if utilfeature.DefaultFeatureGate.Enabled(features.CSIGlobalMountReconstruction) {
+		// A staged volume that a pod directory also names is counted by the
+		// walk below, so the plugins pass registers it without counting it.
+		inPodDir := sets.New[string]()
+		for _, volume := range podVolumes {
+			inPodDir.Insert(volume.pluginName + "/" + volume.volumeSpecName)
+		}
+		rc.reconstructGlobalVolumesCounting(logger, inPodDir)
+	}
 	if err != nil {
 		logger.Error(err, "Cannot get volumes from disk, skip sync states for volume reconstruction")
 		return
@@ -160,6 +165,12 @@ func (rc *reconciler) reconstructVolumes(logger klog.Logger) {
 // Each plugin reports its own global mounts, so this stays free of any one
 // plugin's on-disk layout.
 func (rc *reconciler) reconstructGlobalVolumes(logger klog.Logger) {
+	rc.reconstructGlobalVolumesCounting(logger, nil)
+}
+
+// reconstructGlobalVolumesCounting is reconstructGlobalVolumes where a volume
+// whose "<plugin>/<spec name>" is in inPodDir is registered but not counted.
+func (rc *reconciler) reconstructGlobalVolumesCounting(logger klog.Logger, inPodDir sets.Set[string]) {
 	for _, plugin := range rc.volumePluginMgr.FindGlobalVolumeListerPlugins() {
 		globalVolumes, err := plugin.ListGlobalVolumes()
 		if err != nil {
@@ -167,12 +178,17 @@ func (rc *reconciler) reconstructGlobalVolumes(logger klog.Logger) {
 			continue
 		}
 		for _, globalVolume := range globalVolumes {
-			rc.reconstructGlobalVolume(logger, plugin, globalVolume)
+			counted := !inPodDir.Has(plugin.GetPluginName() + "/" + globalVolume.Spec.Name())
+			rc.reconstructGlobalVolumeCounting(logger, plugin, globalVolume, counted)
 		}
 	}
 }
 
 func (rc *reconciler) reconstructGlobalVolume(logger klog.Logger, plugin volumepkg.GlobalVolumeListerPlugin, globalVolume volumepkg.GlobalVolume) {
+	rc.reconstructGlobalVolumeCounting(logger, plugin, globalVolume, true)
+}
+
+func (rc *reconciler) reconstructGlobalVolumeCounting(logger klog.Logger, plugin volumepkg.GlobalVolumeListerPlugin, globalVolume volumepkg.GlobalVolume, counted bool) {
 	// The desired state of world names a volume by device when the plugin can
 	// device mount it, and by pod otherwise. Only the first kind can be matched
 	// against what is found on disk, since there is no pod here to name it
@@ -207,14 +223,21 @@ func (rc *reconciler) reconstructGlobalVolume(logger klog.Logger, plugin volumep
 
 	// Counted alongside the pod directory walk in the same metric: both are
 	// reconstruction attempts, and a rollback below shows up as an error.
-	metrics.ReconstructVolumeOperationsTotal.Inc()
+	if counted {
+		metrics.ReconstructVolumeOperationsTotal.Inc()
+	}
+	failed := func() {
+		if counted {
+			metrics.ReconstructVolumeOperationsErrorsTotal.Inc()
+		}
+	}
 
 	// devicePath is left empty on purpose: it is filled in later from
 	// node.status.volumesAttached, the same way reconstructed pod volumes are.
 	if err := rc.actualStateOfWorld.AddAttachUncertainReconstructedVolume(
 		logger, volumeName, globalVolume.Spec, rc.nodeName, ""); err != nil {
 		logger.Error(err, "Could not add global mount to actual state of world", "volumeName", volumeName)
-		metrics.ReconstructVolumeOperationsErrorsTotal.Inc()
+		failed()
 		return
 	}
 	// Marked as found during reconstruction, like the device of a reconstructed
@@ -230,7 +253,7 @@ func (rc *reconciler) reconstructGlobalVolume(logger klog.Logger, plugin volumep
 		if err := rc.actualStateOfWorld.DeleteVolume(volumeName); err != nil {
 			logger.Error(err, "Could not remove the global mount from the actual state of world", "volumeName", volumeName)
 		}
-		metrics.ReconstructVolumeOperationsErrorsTotal.Inc()
+		failed()
 		return
 	}
 
@@ -241,7 +264,7 @@ func (rc *reconciler) reconstructGlobalVolume(logger klog.Logger, plugin volumep
 func (rc *reconciler) updateStates(logger klog.Logger, reconstructedVolumes map[v1.UniqueVolumeName]*globalVolumeInfo) {
 	for _, gvl := range reconstructedVolumes {
 		err := rc.actualStateOfWorld.AddAttachUncertainReconstructedVolume(
-			//TODO: the devicePath might not be correct for some volume plugins: see issue #54108
+			// TODO: the devicePath might not be correct for some volume plugins: see issue #54108
 			logger, gvl.volumeName, gvl.volumeSpec, rc.nodeName, gvl.devicePath)
 		if err != nil {
 			logger.Error(err, "Could not add volume information to actual state of world", "volumeName", gvl.volumeName)
